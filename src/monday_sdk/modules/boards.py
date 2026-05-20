@@ -1,7 +1,16 @@
-from typing import List, Optional, Union, Any, Mapping
+import json
+from typing import Dict, Iterable, List, Optional, Tuple, Union, Any, Mapping
 
 from ..graphql_handler import MondayGraphQL
-from ..query_templates import get_boards_query, get_board_by_id_query, get_board_items_query, get_columns_by_board_query
+from ..query_templates import (
+    get_boards_query,
+    get_board_by_id_query,
+    get_board_items_query,
+    get_columns_by_board_query,
+    get_column_revision_query,
+    get_dropdown_label_catalogs_query,
+    update_dropdown_column_settings_query,
+)
 from ..types import MondayApiResponse, Item, BoardKind, BoardState, BoardsOrderBy, Operator, ItemsOrderByDirection
 from ..utils import sleep_according_to_complexity, construct_updated_at_query_params
 from ..constants import DEFAULT_PAGE_LIMIT_BOARDS, DEFAULT_PAGE_LIMIT_ITEMS
@@ -201,3 +210,159 @@ class BoardModule:
     def fetch_columns_by_board_id(self, board_id: Union[int, str]) -> MondayApiResponse:
         query = get_columns_by_board_query(board_id)
         return self.client.execute(query)
+
+    def fetch_dropdown_label_catalogs(
+        self,
+        board_id: Union[int, str],
+        column_ids: List[str],
+    ) -> Dict[str, Dict[int, str]]:
+        """Return ``{column_id: {label_id: label_name}}`` for each dropdown column.
+
+        Parses each column's ``settings_str`` to extract the label catalog.
+        Handles both Monday schema generations:
+          - new: ``settings.labels`` is a list ``[{"id": 1, "name": "Foo"}, ...]``
+          - old: ``settings.labels`` is a dict ``{"1": "Foo", ...}``
+
+        Columns whose ``settings_str`` is missing or fails to parse map to an
+        empty dict.
+        """
+        out: Dict[str, Dict[int, str]] = {cid: {} for cid in column_ids}
+        if not column_ids:
+            return out
+        query = get_dropdown_label_catalogs_query(board_id, column_ids)
+        response = self.client.execute(query)
+        boards = response.data.boards or []
+        if not boards:
+            return out
+        for col in boards[0].columns or []:
+            cid = col.id
+            if cid not in out:
+                continue
+            raw = col.settings_str or "{}"
+            try:
+                settings = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            labels = settings.get("labels")
+            id_to_name: Dict[int, str] = {}
+            if isinstance(labels, list):
+                for lab in labels:
+                    if not isinstance(lab, dict):
+                        continue
+                    raw_id = lab.get("id")
+                    if raw_id is None:
+                        continue
+                    try:
+                        lid = int(raw_id)
+                    except (TypeError, ValueError):
+                        continue
+                    name = lab.get("name")
+                    if isinstance(name, str) and name:
+                        id_to_name[lid] = name
+            elif isinstance(labels, dict):
+                for k, v in labels.items():
+                    try:
+                        lid = int(k)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(v, str) and v:
+                        id_to_name[lid] = v
+            out[cid] = id_to_name
+        return out
+
+    def fetch_column_revision(self, board_id: Union[int, str], column_id: str) -> str:
+        """Return the current ``revision`` token for a column.
+
+        The revision rotates on every ``update_dropdown_column`` mutation, so
+        fetch fresh immediately before each write rather than caching.
+        """
+        query = get_column_revision_query(board_id, column_id)
+        response = self.client.execute(query)
+        boards = response.data.boards or []
+        if not boards:
+            raise RuntimeError(f"board {board_id} not visible")
+        for col in boards[0].columns or []:
+            if col.id == column_id:
+                if col.revision is None:
+                    raise RuntimeError(f"column {column_id} returned no revision field")
+                return str(col.revision)
+        raise RuntimeError(f"column {column_id} not found on board {board_id}")
+
+    def update_dropdown_column_settings(
+        self,
+        board_id: Union[int, str],
+        column_id: str,
+        labels: List[dict],
+        revision: str,
+    ) -> str:
+        """Full-replace the dropdown column's ``settings.labels`` array.
+
+        ``labels`` is the FULL desired label set. Each entry is either:
+          - ``{"id": <int>, "label": "<name>"}`` to keep an existing label, or
+          - ``{"label": "<name>"}`` to create a new label.
+
+        Labels present in the column but omitted from ``labels`` are deleted
+        and any items still referencing them are orphaned. To add labels
+        without deleting, fetch the current catalog first, build a labels
+        list that includes every existing label plus the new ones, then call
+        this method — or use :meth:`pre_create_dropdown_labels` which handles
+        that pattern.
+
+        Returns the new revision token issued by the server. Pass this back
+        on the next mutation, or re-fetch via :meth:`fetch_column_revision`.
+        """
+        query = update_dropdown_column_settings_query(board_id, column_id, labels, revision)
+        response = self.client.execute(query)
+        raw = response.response_data or {}
+        result = (raw.get("data") or {}).get("update_dropdown_column") or {}
+        new_revision = result.get("revision")
+        if new_revision is None:
+            raise RuntimeError(
+                f"update_dropdown_column for board={board_id} column={column_id} "
+                f"returned no revision: {raw}"
+            )
+        return str(new_revision)
+
+    def pre_create_dropdown_labels(
+        self,
+        board_id: Union[int, str],
+        column_id: str,
+        catalog: Dict[int, str],
+        new_label_names: Iterable[str],
+    ) -> Tuple[Dict[int, str], str]:
+        """Append new labels to a dropdown column and return the refreshed catalog.
+
+        Chains :meth:`fetch_column_revision` →
+        :meth:`update_dropdown_column_settings` → :meth:`fetch_dropdown_label_catalogs`
+        and validates that every requested label name appears in the
+        re-fetched catalog (catches silent server-side deduping / rejection).
+
+        ``catalog`` is the current ``{label_id: label_name}`` map, typically
+        obtained from :meth:`fetch_dropdown_label_catalogs`. ``new_label_names``
+        is the iterable of new names to append (label ids are server-assigned).
+
+        Returns ``(new_catalog, new_revision)``. Raises ``RuntimeError`` if
+        any requested name is still absent after the round-trip.
+        """
+        new_names = list(new_label_names)
+        labels_input: List[dict] = [
+            {"id": int(lid), "label": name} for lid, name in catalog.items()
+        ]
+        for new_name in new_names:
+            labels_input.append({"label": new_name})
+
+        revision = self.fetch_column_revision(board_id, column_id)
+        new_revision = self.update_dropdown_column_settings(
+            board_id, column_id, labels_input, revision
+        )
+        catalogs = self.fetch_dropdown_label_catalogs(board_id, [column_id])
+        new_catalog = catalogs.get(column_id, {})
+        existing_names = set(new_catalog.values())
+        still_missing = sorted(n for n in new_names if n not in existing_names)
+        if still_missing:
+            raise RuntimeError(
+                f"pre_create_dropdown_labels failed to materialize "
+                f"{len(still_missing)} label(s) on board={board_id} "
+                f"column={column_id}: {still_missing}"
+            )
+        return new_catalog, new_revision

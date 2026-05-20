@@ -7,6 +7,8 @@ class Column:
     id: Optional[str] = field(default=None)
     title: Optional[str] = field(default=None)
     type: Optional[str] = field(default=None)
+    settings_str: Optional[str] = field(default=None)
+    revision: Optional[str] = field(default=None)
 
 
 @dataclass

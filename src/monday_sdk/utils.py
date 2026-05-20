@@ -81,6 +81,51 @@ def sleep_according_to_complexity(query_complexity) -> None:
     time.sleep(sleep_time)
 
 
+def parse_dropdown_column_value(
+    value: Any,
+    text: Any,
+    id_to_name: dict,
+) -> set:
+    """Resolve a Monday dropdown column_value to a set of selected label names.
+
+    Prefers the JSON ``value`` payload (an unambiguous list of label ids, or
+    a list of chosen-value objects) over splitting ``text`` by comma — text
+    splitting fails on labels that themselves contain a comma.
+
+    Falls back to comma-splitting ``text`` only when ``value`` is missing or
+    cannot be parsed.
+
+    ``id_to_name`` is the ``{label_id: label_name}`` catalog for the dropdown
+    column, as returned by ``BoardModule.fetch_dropdown_label_catalogs``.
+    """
+    if value:
+        try:
+            obj = json.loads(value if isinstance(value, str) else str(value))
+        except (TypeError, json.JSONDecodeError):
+            obj = None
+        if isinstance(obj, dict):
+            ids = obj.get("ids")
+            if isinstance(ids, list):
+                out: set = set()
+                for raw_id in ids:
+                    try:
+                        out.add(id_to_name[int(raw_id)])
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                return out
+            chosen = obj.get("chosenValues")
+            if isinstance(chosen, list):
+                out = set()
+                for c in chosen:
+                    if isinstance(c, dict):
+                        name = c.get("name")
+                        if isinstance(name, str) and name:
+                            out.add(name)
+                return out
+    s = "" if text is None else str(text)
+    return {part.strip() for part in s.split(",") if part.strip()}
+
+
 def construct_updated_at_query_params(start_date: str, end_date: str) -> dict:
     query_params = {"rules": []}
     if start_date:

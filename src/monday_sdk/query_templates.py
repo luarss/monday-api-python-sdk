@@ -701,6 +701,106 @@ def get_items_by_group_query(board_id: Union[int, str], group_id: str, limit: in
     return query
 
 
+# DROPDOWN COLUMN SETTINGS QUERIES
+def get_dropdown_label_catalogs_query(board_id: Union[int, str], column_ids: List[str]) -> str:
+    """Fetch ``settings_str`` for specific dropdown columns on a board.
+
+    The caller parses ``settings_str`` JSON to extract the ``{label_id: label_name}``
+    catalog. Limiting by ``column_ids`` avoids pulling settings for every column
+    on the board.
+    """
+    formatted_ids = "[" + ", ".join(f'"{cid}"' for cid in column_ids) + "]"
+    query = """query
+    {
+        boards(ids: %s) {
+            columns(ids: %s) {
+                id
+                title
+                type
+                settings_str
+            }
+        }
+    }""" % (
+        board_id,
+        formatted_ids,
+    )
+    return query
+
+
+def get_column_revision_query(board_id: Union[int, str], column_id: str) -> str:
+    """Fetch the current ``revision`` token for a column.
+
+    The revision rotates on every ``update_dropdown_column`` mutation and must
+    be passed back on the next mutation. Always fetch fresh immediately before
+    a write rather than caching.
+    """
+    query = """query
+    {
+        boards(ids: %s) {
+            columns(ids: ["%s"]) {
+                id
+                revision
+            }
+        }
+    }""" % (
+        board_id,
+        column_id,
+    )
+    return query
+
+
+def _format_dropdown_labels_input(labels: List[dict]) -> str:
+    """Format a list of label dicts into GraphQL input-object literal syntax.
+
+    Each label is ``{"id": int, "label": str}`` (existing label, kept) or
+    ``{"label": str}`` (new label, server assigns an id). Uses ``json.dumps``
+    on the label name to produce a correctly-escaped GraphQL string literal
+    so labels containing quotes or backslashes serialize safely.
+    """
+    parts: List[str] = []
+    for lab in labels:
+        fields: List[str] = []
+        lab_id = lab.get("id")
+        if lab_id is not None:
+            fields.append(f"id: {int(lab_id)}")
+        fields.append(f"label: {json.dumps(lab['label'])}")
+        parts.append("{" + ", ".join(fields) + "}")
+    return "[" + ", ".join(parts) + "]"
+
+
+def update_dropdown_column_settings_query(
+    board_id: Union[int, str],
+    column_id: str,
+    labels: List[dict],
+    revision: str,
+) -> str:
+    """Build the ``update_dropdown_column`` mutation.
+
+    ``labels`` is the FULL desired label set: omitted labels are deleted (and
+    will orphan any items that still reference them). To add a label without
+    losing the existing set, pass the existing catalog plus the new labels.
+    """
+    labels_literal = _format_dropdown_labels_input(labels)
+    query = """mutation
+    {
+        update_dropdown_column(
+            board_id: %s,
+            id: "%s",
+            revision: "%s",
+            settings: { labels: %s }
+        ) {
+            id
+            revision
+        }
+    }""" % (
+        board_id,
+        column_id,
+        revision,
+        labels_literal,
+    )
+    return query
+
+
 def get_complexity_query():
     query = """
     query
